@@ -1,0 +1,88 @@
+name: Admission webhook cert-manager preflight
+on:
+  push:
+    branches: [ci/admission-webhook-cert-manager]
+permissions:
+  contents: read
+env:
+  CONTRIBUTION: b13b003c3e47376d61ae4191645bbfde24529cc9
+  BASELINE: b44c7b6596ffa576cb9bfa280b4b7be5fe3c1ac0
+  CHART: charts/cloud-security/kubernetes-cluster
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        helm: [v3.19.0, v4.2.3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CONTRIBUTION }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ matrix.helm }}
+      - name: Verify revision and render modes
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONTRIBUTION"
+          test "$(git rev-parse HEAD^)" = "$BASELINE"
+          helm version --short
+          git diff --check "$BASELINE" "$CONTRIBUTION"
+          bash tests/admission-controller-cert-manager.sh
+          helm lint "$CHART" --strict
+          helm lint "$CHART" --strict --set admissionController.enabled=true --set admissionController.certManager.enabled=true
+      - name: Package and index the chart
+        run: |
+          target="$(mktemp -d)"
+          helm package "$CHART" -d "$target/releases"
+          cp index.yaml "$target/index.yaml"
+          helm repo index --merge "$target/index.yaml" "$target"
+          test -s "$target/index.yaml"
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CONTRIBUTION }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.2.3
+      - name: Start isolated Kubernetes and install cert-manager
+        run: |
+          export KUBECONFIG="$RUNNER_TEMP/tenable-helm74-kubeconfig"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = "$CONTRIBUTION"
+          test "$(git rev-parse HEAD^)" = "$BASELINE"
+          curl --fail --silent --show-error --location https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 --output "$RUNNER_TEMP/kind"
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8e0d  $RUNNER_TEMP/kind" | sha256sum -c
+          chmod +x "$RUNNER_TEMP/kind"
+          "$RUNNER_TEMP/kind" create cluster --name tenable-helm74 --wait 120s
+          kubectl version
+          curl --fail --silent --show-error --location https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml --output "$RUNNER_TEMP/cert-manager.yaml"
+          echo "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74  $RUNNER_TEMP/cert-manager.yaml" | sha256sum -c
+          kubectl apply -f "$RUNNER_TEMP/cert-manager.yaml"
+          kubectl -n cert-manager wait --for=condition=Available --timeout=180s deployment --all
+      - name: Verify certificate issuance, injection and hostname
+        run: |
+          namespace=admission-test
+          prefix=kubernetes-cluster-admission-controller
+          kubectl create namespace "$namespace"
+          helm template cert-test "$CHART" -n default --set namespaceOverride="$namespace" \
+            --set admissionController.enabled=true --set admissionController.certManager.enabled=true \
+            --show-only templates/admission-controller/cert-manager.yaml \
+            --show-only templates/admission-controller/validating-webhook-configuration.yaml > "$RUNNER_TEMP/webhook-tls.yaml"
+          kubectl apply -f "$RUNNER_TEMP/webhook-tls.yaml"
+          kubectl -n "$namespace" wait --for=condition=Ready --timeout=120s certificate/"$prefix-webhook"
+          kubectl wait --for=jsonpath='{.webhooks[0].clientConfig.caBundle}' --timeout=120s validatingwebhookconfiguration/"$prefix-vwc"
+          kubectl get validatingwebhookconfiguration "$prefix-vwc" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' |
+            base64 -d > "$RUNNER_TEMP/ca.pem"
+          kubectl -n "$namespace" get secret "$prefix-webhook-tls" -o jsonpath='{.data.ca\.crt}' |
+            base64 -d | cmp - "$RUNNER_TEMP/ca.pem"
+          kubectl -n "$namespace" get secret "$prefix-webhook-tls" -o jsonpath='{.data.tls\.crt}' |
+            base64 -d > "$RUNNER_TEMP/leaf.pem"
+          test -n "$(kubectl -n "$namespace" get secret "$prefix-webhook-tls" -o jsonpath='{.data.tls\.key}')"
+          openssl verify -purpose sslserver -verify_hostname "$prefix-service.$namespace.svc" -CAfile "$RUNNER_TEMP/ca.pem" "$RUNNER_TEMP/leaf.pem"
