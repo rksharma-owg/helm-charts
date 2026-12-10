@@ -2,6 +2,9 @@ name: Admission webhook cert-manager preflight
 on:
   push:
     branches: [ci/admission-webhook-cert-manager]
+defaults:
+  run:
+    shell: bash
 permissions:
   contents: read
 env:
@@ -58,9 +61,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CONTRIBUTION"
           test "$(git rev-parse HEAD^)" = "$BASELINE"
           curl --fail --silent --show-error --location https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 --output "$RUNNER_TEMP/kind"
-          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8e0d  $RUNNER_TEMP/kind" | sha256sum -c
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c
           chmod +x "$RUNNER_TEMP/kind"
-          "$RUNNER_TEMP/kind" create cluster --name tenable-helm74 --wait 120s
+          "$RUNNER_TEMP/kind" create cluster --name tenable-helm74 --wait 120s --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
           kubectl version
           curl --fail --silent --show-error --location https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml --output "$RUNNER_TEMP/cert-manager.yaml"
           echo "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74  $RUNNER_TEMP/cert-manager.yaml" | sha256sum -c
